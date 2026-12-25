@@ -2,6 +2,8 @@
 
 Backend for payment-gated orders, async rider dispatch, and live tracking. The service is a single deployable FastAPI app; it runs the HTTP API and a database-backed dispatch queue consumer in separate modules. PostgreSQL is the deployment database. SQLite is available for a quick local run.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the request flow, data model, concurrency design, and trade-offs.
+
 ## Run locally
 
 With Docker Compose (PostgreSQL, API, dispatch worker, and evaluation hooks enabled):
@@ -84,3 +86,27 @@ The current location table stores only the latest point and has freshness plus l
 ## Configuration
 
 See `.env.example`. The Compose setup turns on evaluation hooks for local evaluation. In a public deployment, set strong `JWT_SECRET`, `ADMIN_TOKEN`, and database credentials, and explicitly set `EVAL_ACTORS_ENABLED` to the desired value. Set `WEBHOOK_SECRET=whsec_aiopen_r2_test` for the supplied evaluator signature.
+
+## Test logins
+
+There are no static test usernames or passwords. With `EVAL_ACTORS_ENABLED=true`, call `POST /api/eval/actors` to create database-backed customer, restaurant, and rider actors and receive role-specific bearer tokens. Use the returned token in Swagger's **Authorize** dialog. The actors remain in the database; keep evaluation actor counts small on the live deployment.
+
+## Feature status
+
+| Requirement | Status |
+| --- | --- |
+| JWT roles, request validation, and OpenAPI docs | Implemented |
+| Payment-gated order state machine and idempotency | Implemented |
+| Latest rider location and 60-second online cutoff | Implemented |
+| Queue-driven dispatch, expiring offers, and capacity checks | Implemented |
+| SSE snapshots, durable events, and ETA | Implemented |
+| Signed, idempotent payment webhook | Implemented |
+| Database-grounded support and delay classification | Implemented with deterministic tool-backed responses |
+| Concurrent race and 100-rider/300-order load run | Not recorded as completed |
+
+The deployment's root redirect, `/api/health`, and `/docs` were checked after deployment. The full payment, dispatch, SSE, and load scenarios should still be exercised before making performance claims.
+
+## AI usage and tool-call log
+
+`POST /api/support/ask` returns a `tool_calls` array with the database lookups used for that response. `lookup_order` reads the authenticated account's order; `lookup_rider_location` is included when rider location is relevant. Delay classification is based on stored order state and location. This implementation does not call an external language model, and it does not persist a separate AI audit table.
+
