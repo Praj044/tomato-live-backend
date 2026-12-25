@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     dispatch_radius_km: float = 5.0
     dispatch_retry_seconds: int = 5
     start_dispatch_worker: bool = True
+    vercel_queue_enabled: bool = False
     admin_token: str = ""
 
 
