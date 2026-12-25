@@ -22,6 +22,7 @@ from app.db import SessionLocal, engine, init_db
 from app.dispatch import OFFER_SECONDS, create_dispatch_worker, enqueue
 from app.domain import add_event, as_utc, eta_details, order_json, tracking_snapshot, transition
 from app.models import DispatchJob, IdempotencyRecord, Offer, Order, OrderEvent, PaymentEvent, RiderLocation, User, utcnow
+from app.queueing import publish_dispatch
 from app.schemas import ClassifyDelayInput, CreateOrderInput, EvalActorsRequest, LocationInput, PaymentWebhook, StatusInput, SupportAskInput
 from app.security import Principal, current_principal, get_db, issue_token, require_roles
 
@@ -152,7 +153,7 @@ def _authorized_order(db: Session, order_id: str, principal: Principal) -> Order
 
 
 @app.post("/api/orders/{order_id}/status", tags=["orders"], summary="Advance an order through its state machine")
-def update_order_status(order_id: str, payload: StatusInput, principal: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+async def update_order_status(order_id: str, payload: StatusInput, principal: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     order = db.scalars(select(Order).where(Order.id == order_id).with_for_update()).first()
     if not order:
         raise HTTPException(status_code=404, detail={"code": "order_not_found", "message": "Order was not found"})
@@ -170,14 +171,21 @@ def update_order_status(order_id: str, payload: StatusInput, principal: Principa
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "Only the assigned rider or admin can update delivery status"})
     old_status = order.status
     transition(order, target)
+    queue_dispatch = target == "READY" and order.status == "READY" and not order.rider_id
     if target != old_status:
         add_event(db, order.id, "status_changed", {"from": old_status, "status": target})
-        if target == "READY":
-            enqueue(db, order.id)
         if target == "CANCELLED":
             db.query(Offer).filter(Offer.order_id == order.id, Offer.status == "PENDING").update({"status": "CANCELLED"})
+    if queue_dispatch:
+        enqueue(db, order.id)
     db.commit()
     db.refresh(order)
+    if queue_dispatch and settings.vercel_queue_enabled:
+        try:
+            await publish_dispatch(order.id)
+        except Exception as exc:
+            logging.getLogger("tomato.api").exception("Could not publish dispatch message")
+            raise HTTPException(status_code=503, detail={"code": "dispatch_queue_unavailable", "message": "Order is READY; retry this status request to enqueue dispatch"}) from exc
     return order_json(order)
 
 
