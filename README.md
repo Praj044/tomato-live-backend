@@ -1,0 +1,74 @@
+# Tomato Live
+
+Backend for payment-gated orders, async rider dispatch, and live tracking. The service is a single deployable FastAPI app; it runs the HTTP API and a database-backed dispatch queue consumer in separate modules. PostgreSQL is the deployment database. SQLite is available for a quick local run.
+
+## Run locally
+
+With Docker Compose (PostgreSQL, API, dispatch worker, and evaluation hooks enabled):
+
+```sh
+docker compose up --build
+```
+
+Then open [http://localhost:8000/docs](http://localhost:8000/docs). To run without Docker, create a virtual environment, install the project with `pip install -e .`, copy `.env.example` to `.env`, and run `uvicorn app.main:app --reload`. Set `DATABASE_URL=sqlite:///./tomato.db` for the local SQLite option. The service creates its tables at startup.
+
+## Authentication and actors
+
+Protected routes use `Authorization: Bearer <JWT>`. Tokens are HS256 JWTs with a one day default lifetime. The role is looked up against the active database actor on every request. Roles are `customer`, `restaurant`, `rider`, and `admin`; set `ADMIN_TOKEN` to enable a fixed admin credential. Evaluation actors are disabled unless `EVAL_ACTORS_ENABLED=true`.
+
+Errors use one envelope: `{"error":{"code":"...","message":"..."}}`. Validation errors include a `details` array. FastAPI's OpenAPI document and Swagger UI are available at `/openapi.json` and `/docs`.
+
+## Main flow
+
+1. A customer creates an order with `POST /api/orders`, an `Idempotency-Key`, a restaurant id, items, and dropoff coordinates. The order starts `PLACED` and payment `PENDING`.
+2. The mock payment provider posts a signed `payment.succeeded` webhook. The order becomes `ACCEPTED` only after a valid payment. Webhook `data.amount` is the order total in major currency units, such as `18.50`.
+3. The restaurant advances the order to `READY` using `POST /api/orders/{id}/status`. This transaction also puts a dispatch job in the durable queue.
+4. The worker finds the nearest online rider inside `DISPATCH_RADIUS_KM`, reserves capacity, and creates a 30 second offer. An expired/declined offer is excluded for that order and dispatch advances to the next candidate. If there is no rider, the job is retried.
+5. The rider accepts at `POST /api/riders/{id}/offers/{offerId}/accept`. The order locks serialize accept attempts. A late accept receives `409 offer_expired`. Rider capacity counts both accepted active orders and unexpired offers.
+6. The rider reports `PICKED_UP` and `DELIVERED`; customer tracking is an SSE stream at `GET /api/orders/{id}/track`.
+
+`POST /api/orders/{id}/status` accepts only legal state transitions. Customers or restaurants may cancel before pickup; after pickup cancellation is rejected by the state machine. Restaurants set `READY`; assigned riders set `PICKED_UP` and `DELIVERED`.
+
+## API examples
+
+Create an order:
+
+```http
+POST /api/orders
+Authorization: Bearer <customer-token>
+Idempotency-Key: checkout-001
+Content-Type: application/json
+
+{"restaurant_id":"<restaurant-id>","items":[{"name":"Bowl","quantity":1,"unit_price":"18.50"}],"dropoff":{"lat":37.775,"lng":-122.419}}
+```
+
+Sign a webhook using the exact raw body bytes. `X-Signature` is `t=<unix-seconds>,v1=<lowercase hex HMAC-SHA256(secret, "<t>.<raw body>")>`; default secret is `whsec_aiopen_r2_test`.
+
+```json
+{"id":"evt-001","type":"payment.succeeded","data":{"order_id":"<order-id>","amount":"18.50"}}
+```
+
+Rider location pings are upserts into one indexed latest-location row per rider, so five second pings do not grow a location history table. Dispatch only considers pings updated within 60 seconds and uses a latitude/longitude bounding box before exact distance sorting.
+
+## Evaluation hooks
+
+- `POST /api/eval/actors`: enable with `EVAL_ACTORS_ENABLED=true`. Accepts `{ "riders": n, "restaurants": n, "customers": n, "near": {"lat": number, "lng": number}, "rider_capacity": 2 }`; returns exactly the requested actor arrays and signed tokens. Rider actors get a fresh location at `near`.
+- `GET /api/riders/{id}/offers`: returns `{"offers":[{"offer_id":"...","order_id":"..."}]}` for unexpired pending offers.
+- `POST /api/payments/webhook`: validates HMAC, timestamp tolerance, event id uniqueness, and amount before processing.
+- Order responses include `id`, `status`, and numeric `total`.
+
+## Tracking and support
+
+SSE starts with a `snapshot` event, then emits durable `status_changed`, `rider_assigned`, and `rider_location` events. Send `Last-Event-ID` when reconnecting. ETA uses current distance and reported speed, with a conservative 5 m/s fallback and two minutes for an order not yet picked up. Events are stored in PostgreSQL, so a reconnect or another API process can resume from its event id.
+
+`POST /api/support/ask` uses database-backed `lookup_order` and `lookup_rider_location` tools. It reports the recorded order status, location and ETA, or says that the available data cannot confirm a location. `POST /api/support/classify-delay` (admin) returns a state-based reason such as `restaurant_preparation`, `rider_dispatch`, or `in_transit` with evidence from the order and latest location.
+
+## Dispatch and scaling notes
+
+The `dispatch_jobs` table is a durable queue. A READY update and its job enqueue share one database transaction. Consumers claim with `FOR UPDATE SKIP LOCKED`; order and rider rows are locked while offers/capacity are checked. The order row is locked again on acceptance, so simultaneous accepts cannot attach two riders. Offers count as capacity reservations while they are pending. Use PostgreSQL for deployment and concurrency; the SQLite mode is for local development and does not provide PostgreSQL row-lock semantics.
+
+The current location table stores only the latest point and has freshness plus latitude/longitude indexes. For a much denser city or many independent dispatch consumers, move the same query boundary to Redis GEO or PostGIS and add a broker consumer; the API contract and durable assignment checks remain the same. Run one app process per deployment replica; multiple replicas can safely consume database jobs.
+
+## Configuration
+
+See `.env.example`. The Compose setup turns on evaluation hooks for local evaluation. In a public deployment, set strong `JWT_SECRET`, `ADMIN_TOKEN`, and database credentials, and explicitly set `EVAL_ACTORS_ENABLED` to the desired value. Set `WEBHOOK_SECRET=whsec_aiopen_r2_test` for the supplied evaluator signature.
