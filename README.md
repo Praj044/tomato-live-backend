@@ -12,6 +12,18 @@ docker compose up --build
 
 Then open [http://localhost:8000/docs](http://localhost:8000/docs). To run without Docker, create a virtual environment, install the project with `pip install -e .`, copy `.env.example` to `.env`, and run `uvicorn app.main:app --reload`. Set `DATABASE_URL=sqlite:///./tomato.db` for the local SQLite option. The service creates its tables at startup.
 
+## Deploy on Vercel
+
+This repository is Vercel-ready. Vercel runs the FastAPI app as a Python Function and Vercel Queues invokes a separate private dispatch consumer. The app disables its in-process worker in Vercel; PostgreSQL continues to hold the durable assignment and offer state, while the queue delivers dispatch and 30 second offer-timeout work.
+
+1. Import `Praj044/tomato-live-backend` in Vercel and deploy the `main` branch. Vercel detects the FastAPI entrypoint at `app/main.py`.
+2. Connect a Postgres provider from the Vercel Marketplace and set `DATABASE_URL` to its connection string. The SQLAlchemy URL may be `postgresql://` or `postgres://`; this app selects the psycopg 3 driver automatically.
+3. Enable Vercel Queues for the project. The Python subscriber is declared in `pyproject.toml` as `app.vercel_worker`.
+4. Set these Vercel environment variables: `JWT_SECRET` to a new long random value; `WEBHOOK_SECRET=whsec_aiopen_r2_test`; `EVAL_ACTORS_ENABLED=true` for evaluation (otherwise `false`); `START_DISPATCH_WORKER=false`; and `VERCEL_QUEUE_ENABLED=true`. `DISPATCH_RADIUS_KM` and `DISPATCH_RETRY_SECONDS` are optional.
+5. Redeploy after connecting storage and setting the environment. Open `/docs` on the deployment to inspect the live API.
+
+Vercel's current FastAPI runtime runs an ASGI application as a Function, and its Queues service supports Python subscribers in push mode. SSE clients should reconnect and send `Last-Event-ID` because function durations are finite. See Vercel's [FastAPI deployment guide](https://vercel.com/docs/frameworks/backend/fastapi), [Python Queues SDK reference](https://vercel.com/docs/queues/python-sdk), and [Marketplace Postgres guide](https://vercel.com/docs/postgres).
+
 ## Authentication and actors
 
 Protected routes use `Authorization: Bearer <JWT>`. Tokens are HS256 JWTs with a one day default lifetime. The role is looked up against the active database actor on every request. Roles are `customer`, `restaurant`, `rider`, and `admin`; set `ADMIN_TOKEN` to enable a fixed admin credential. Evaluation actors are disabled unless `EVAL_ACTORS_ENABLED=true`.
@@ -65,7 +77,7 @@ SSE starts with a `snapshot` event, then emits durable `status_changed`, `rider_
 
 ## Dispatch and scaling notes
 
-The `dispatch_jobs` table is a durable queue. A READY update and its job enqueue share one database transaction. Consumers claim with `FOR UPDATE SKIP LOCKED`; order and rider rows are locked while offers/capacity are checked. The order row is locked again on acceptance, so simultaneous accepts cannot attach two riders. Offers count as capacity reservations while they are pending. Use PostgreSQL for deployment and concurrency; the SQLite mode is for local development and does not provide PostgreSQL row-lock semantics.
+The `dispatch_jobs` table is a durable queue/outbox. A READY update and its job enqueue share one database transaction. Local consumers claim with `FOR UPDATE SKIP LOCKED`; Vercel Queues messages point to the same durable job. Order and rider rows are locked while offers/capacity are checked. The order row is locked again on acceptance, so simultaneous accepts cannot attach two riders. Offers count as capacity reservations while they are pending. Use PostgreSQL for deployment and concurrency; the SQLite mode is for local development and does not provide PostgreSQL row-lock semantics.
 
 The current location table stores only the latest point and has freshness plus latitude/longitude indexes. For a much denser city or many independent dispatch consumers, move the same query boundary to Redis GEO or PostGIS and add a broker consumer; the API contract and durable assignment checks remain the same. Run one app process per deployment replica; multiple replicas can safely consume database jobs.
 
