@@ -9,7 +9,7 @@ from sqlalchemy import func, or_, select
 
 from app.config import settings
 from app.db import SessionLocal
-from app.domain import add_event, haversine_km
+from app.domain import add_event, as_utc, haversine_km
 from app.models import DispatchJob, Offer, Order, RiderLocation, User, utcnow
 
 log = logging.getLogger("tomato.dispatch")
@@ -90,24 +90,31 @@ class DispatchWorker:
         self._dispatch(order_id)
         return True
 
-    def _dispatch(self, order_id: str) -> None:
+    def _dispatch(self, order_id: str) -> dict:
         now = utcnow()
         with SessionLocal() as db:
             order = db.scalars(select(Order).where(Order.id == order_id).with_for_update()).first()
             job = db.scalars(select(DispatchJob).where(DispatchJob.order_id == order_id).with_for_update()).first()
             if not job:
-                return
+                return {"state": "done"}
             if not order or order.status != "READY" or order.rider_id:
                 job.finished = True
                 job.claimed_at = None
                 db.commit()
-                return
+                return {"state": "done"}
+            expired = db.scalars(
+                select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING", Offer.expires_at <= now).with_for_update(skip_locked=True)
+            ).all()
+            for offer in expired:
+                offer.status = "EXPIRED"
+                add_event(db, order.id, "offer_expired", {"offer_id": offer.id})
             active_offer = db.scalars(select(Offer.id).where(Offer.order_id == order.id, Offer.status == "PENDING", Offer.expires_at > now)).first()
             if active_offer:
+                offer = db.get(Offer, active_offer)
                 job.finished = True
                 job.claimed_at = None
                 db.commit()
-                return
+                return {"state": "offered", "offer_id": offer.id, "expires_at": as_utc(offer.expires_at).isoformat()}
             excluded = set(db.scalars(select(Offer.rider_id).where(Offer.order_id == order.id)).all())
             radius = settings.dispatch_radius_km
             lat, lng = float(order.dropoff_lat), float(order.dropoff_lng)
@@ -142,11 +149,17 @@ class DispatchWorker:
                 job.claimed_at = None
                 job.attempts += 1
                 db.commit()
-                return
+                return {"state": "offered", "offer_id": offer.id, "expires_at": as_utc(offer.expires_at).isoformat()}
             job.available_at = now + timedelta(seconds=settings.dispatch_retry_seconds)
             job.claimed_at = None
             job.attempts += 1
             db.commit()
+            return {"state": "retry", "attempt": job.attempts}
+
+
+def dispatch_order(order_id: str) -> dict:
+    """Process one order from an external push queue such as Vercel Queues."""
+    return DispatchWorker()._dispatch(order_id)
 
 
 def create_dispatch_worker() -> DispatchWorker | None:
