@@ -1,0 +1,28 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato
+      POSTGRES_DB: tomato
+    ports: ["5432:5432"]
+    volumes: ["tomato_pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://tomato:tomato@db:5432/tomato
+      JWT_SECRET: local-development-secret-change-me
+      WEBHOOK_SECRET: whsec_aiopen_r2_test
+      EVAL_ACTORS_ENABLED: "true"
+      START_DISPATCH_WORKER: "true"
+    ports: ["8000:8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  tomato_pgdata:
